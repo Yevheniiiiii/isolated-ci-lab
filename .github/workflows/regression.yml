@@ -1,0 +1,140 @@
+name: Isolated PostgreSQL regression
+'on':
+  push:
+    branches: [main]
+    paths: ['.github/workflows/regression.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      FIXTURE_CONTAINER: regression-${{ github.run_id }}-${{ github.run_attempt }}
+      FIXTURE_LABEL: regression-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Start disposable PostgreSQL without network or published ports
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --detach --name "$FIXTURE_CONTAINER" --network none \
+            --label "test.owner=$FIXTURE_LABEL" \
+            -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17
+          test "$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$FIXTURE_CONTAINER")" = none
+          bindings="$(docker inspect --format '{{json .HostConfig.PortBindings}}' "$FIXTURE_CONTAINER")"
+          case "$bindings" in null|'{}') ;; *) exit 1;; esac
+          test -z "$(docker port "$FIXTURE_CONTAINER")"
+          for n in $(seq 1 60); do
+            if test "$(docker exec "$FIXTURE_CONTAINER" cat /proc/1/comm)" = postgres && \
+               docker exec "$FIXTURE_CONTAINER" pg_isready -U postgres -d postgres; then
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+      - name: Verify sequence ordering and bounded queue wait
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import time
+          from decimal import Decimal
+          container = os.environ["FIXTURE_CONTAINER"]
+
+          def sql(statement):
+              return subprocess.run(
+                  ["docker", "exec", "-i", container, "psql", "-XqAt",
+                   "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "postgres", "-f", "-"],
+                  input=statement, check=True, text=True, stdout=subprocess.PIPE
+              ).stdout.strip()
+
+          print("PostgreSQL:", sql("SHOW server_version;"))
+          sql("""
+              CREATE TABLE fixture_message (
+                  sequence_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                  kind text NOT NULL,
+                  wall_time timestamptz NOT NULL
+              );
+              INSERT INTO fixture_message(kind, wall_time)
+              VALUES ('previous', TIMESTAMPTZ '2030-01-01 00:00:02+00');
+              INSERT INTO fixture_message(kind, wall_time)
+              VALUES ('next', TIMESTAMPTZ '2030-01-01 00:00:01+00');
+          """)
+          assert sql("""
+              SELECT count(*) FROM fixture_message
+              WHERE kind = 'next' AND wall_time >
+              (SELECT wall_time FROM fixture_message WHERE kind = 'previous');
+          """) == "0", "The old wall-clock condition must reproduce the dropped event"
+          assert sql("""
+              SELECT count(*) FROM fixture_message
+              WHERE kind = 'next' AND sequence_id >
+              (SELECT sequence_id FROM fixture_message WHERE kind = 'previous');
+          """) == "1", "Insertion ordering must preserve the new event"
+          print("PASS: deterministic wall-clock backstep and insertion ordering")
+
+          sql("""
+              CREATE TABLE fixture_task (
+                  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                  root text NOT NULL,
+                  state text NOT NULL DEFAULT 'queued',
+                  not_before timestamptz NOT NULL
+              );
+              INSERT INTO fixture_task(root, not_before)
+              VALUES ('other', clock_timestamp()), ('later', clock_timestamp() + interval '1 hour');
+          """)
+          first = sql("""
+              INSERT INTO fixture_task(root, not_before)
+              VALUES ('near', clock_timestamp() + interval '3 seconds');
+              SELECT count(*) FROM fixture_task
+              WHERE root = 'near' AND state = 'queued' AND not_before <= clock_timestamp();
+          """)
+          assert first == "0", "An immediate worker pass must see no due task"
+          original = sql("SELECT not_before FROM fixture_task WHERE root = 'near';")
+
+          def pump(root):
+              assert root in ("near", "later")
+              deadline = time.monotonic() + 8
+              while True:
+                  claimed = sql(f"""
+                      UPDATE fixture_task SET state = 'done'
+                      WHERE root = '{root}' AND state = 'queued'
+                        AND not_before <= clock_timestamp()
+                      RETURNING id;
+                  """)
+                  if claimed:
+                      return "completed"
+                  delay = sql(f"""
+                      SELECT min(extract(epoch FROM (not_before - clock_timestamp())))
+                      FROM fixture_task WHERE root = '{root}' AND state = 'queued';
+                  """)
+                  if not delay or Decimal(delay) > 5:
+                      return "durable_wait"
+                  remaining = deadline - time.monotonic()
+                  assert remaining > 0, "A near-term queued task did not become ready"
+                  time.sleep(min(remaining, max(0.05, min(float(Decimal(delay)), 0.25))))
+
+          assert pump("near") == "completed"
+          assert sql("SELECT not_before FROM fixture_task WHERE root = 'near';") == original
+          assert sql("SELECT state FROM fixture_task WHERE root = 'other';") == "queued"
+          assert pump("later") == "durable_wait"
+          assert sql("SELECT state FROM fixture_task WHERE root = 'later';") == "queued"
+          assert sql("SELECT state FROM fixture_task WHERE root = 'near';") == "done"
+          print("PASS: the near-term task completes, not_before remains unchanged, other cases untouched")
+          print("PASS: long-term queue wait remains durable")
+          PY
+      - name: Remove only the disposable fixture
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if docker container inspect "$FIXTURE_CONTAINER" >/dev/null 2>&1; then
+            test "$(docker inspect --format '{{index .Config.Labels "test.owner"}}' "$FIXTURE_CONTAINER")" = "$FIXTURE_LABEL"
+            test "$(docker inspect --format '{{.Name}}' "$FIXTURE_CONTAINER")" = "/$FIXTURE_CONTAINER"
+            if test "$(docker inspect --format '{{.State.Running}}' "$FIXTURE_CONTAINER")" = true; then
+              docker stop "$FIXTURE_CONTAINER"
+            fi
+            docker rm "$FIXTURE_CONTAINER"
+          fi
+          ! docker container inspect "$FIXTURE_CONTAINER" >/dev/null 2>&1
