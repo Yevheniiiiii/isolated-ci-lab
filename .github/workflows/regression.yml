@@ -93,28 +93,58 @@ jobs:
           assert first == "0", "An immediate worker pass must see no due task"
           original = sql("SELECT not_before FROM fixture_task WHERE root = 'near';")
 
+          def drain_until_wait(poll, work, next_delay, *, wait_limit=5.0, max_rounds=30):
+              """Drain a case without confusing a near-term scheduled task with a durable wait."""
+              import time
+
+              deadline = None
+              for _ in range(max_rounds):
+                  outcome = poll()
+                  assert not outcome.get("errors"), outcome
+                  if work():
+                      continue
+                  delay = next_delay()
+                  if delay is None or float(delay) > wait_limit:
+                      return
+                  if deadline is None:
+                      deadline = time.monotonic() + wait_limit
+                  remaining = deadline - time.monotonic()
+                  assert remaining > 0, "Near-term queued task did not become claimable"
+                  time.sleep(min(remaining, max(0.025, float(delay) + 0.025)))
+              raise AssertionError("Case cycle did not reach a durable wait")
+
           def pump(root):
               assert root in ("near", "later")
-              deadline = time.monotonic() + 8
-              while True:
-                  claimed = sql(f"""
+              def work():
+                  return bool(sql(f"""
                       UPDATE fixture_task SET state = 'done'
                       WHERE root = '{root}' AND state = 'queued'
                         AND not_before <= clock_timestamp()
                       RETURNING id;
-                  """)
-                  if claimed:
-                      return "completed"
-                  delay = sql(f"""
+                  """))
+              def delay():
+                  value = sql(f"""
                       SELECT min(extract(epoch FROM (not_before - clock_timestamp())))
                       FROM fixture_task WHERE root = '{root}' AND state = 'queued';
                   """)
-                  if not delay or Decimal(delay) > 5:
-                      return "durable_wait"
-                  remaining = deadline - time.monotonic()
-                  assert remaining > 0, "A near-term queued task did not become ready"
-                  time.sleep(min(remaining, max(0.05, min(float(Decimal(delay)), 0.25))))
-
+                  return Decimal(value) if value else None
+              drain_until_wait(lambda: {"errors": []}, work, delay)
+              return "completed" if sql(f"SELECT state FROM fixture_task WHERE root = '{root}';") == "done" else "durable_wait"
+          calls = []
+          try:
+              drain_until_wait(lambda: {"errors": ["synthetic_error"]}, lambda: calls.append(1), lambda: None)
+          except AssertionError as exc:
+              assert "synthetic_error" in str(exc)
+          else:
+              raise AssertionError("A poll error must not be ignored")
+          assert calls == [], "Workers must not run after a failed poll"
+          try:
+              drain_until_wait(lambda: {"errors": []}, lambda: False, lambda: 0, wait_limit=0.1, max_rounds=30)
+          except AssertionError as exc:
+              assert "did not become claimable" in str(exc)
+          else:
+              raise AssertionError("Unclaimable due task must fail")
+          print("PASS: poll failures and unclaimable tasks cannot be hidden")
           assert pump("near") == "completed"
           assert sql("SELECT not_before FROM fixture_task WHERE root = 'near';") == original
           assert sql("SELECT state FROM fixture_task WHERE root = 'other';") == "queued"
